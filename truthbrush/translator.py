@@ -1,9 +1,10 @@
-"""Optional translation of posts via Anthropic Claude, OpenAI GPT, or Google Translate fallback.
+"""Optional translation of posts via Anthropic Claude, OpenAI GPT, or Google Translate.
 
-Provider is chosen with the TRANSLATE_PROVIDER env var (``anthropic`` | ``openai`` |
-``google``). When unset, it auto-detects: OpenAI if OPENAI_API_KEY is set (keeps the
-previous behaviour), otherwise Anthropic if ANTHROPIC_API_KEY is set, otherwise the free
-Google Translate fallback. A provider whose API key is missing falls back to Google Translate.
+TRANSLATE_PROVIDER (``anthropic`` | ``openai`` | ``google``) picks the primary
+backend; unset auto-detects (OpenAI, then Anthropic, then Google). The translator
+builds an ordered chain: the primary first, then the other LLM as plan B (when its
+key is set) and Google Translate as the last resort. A backend that errors, is out
+of credit or returns empty automatically fails over to the next one in the chain.
 """
 
 import json
@@ -110,10 +111,13 @@ class UsageTracker:
 
 
 class PostTranslator:
-    """Translates text to a target language.
+    """Translates text to a target language through an ordered chain of backends.
 
-    Backend selected via TRANSLATE_PROVIDER (anthropic | openai | google); when unset,
-    prefers OpenAI, then Anthropic, then the free Google Translate fallback.
+    TRANSLATE_PROVIDER picks the primary backend (anthropic | openai | google);
+    when unset it auto-detects (OpenAI, then Anthropic, then Google). When the
+    primary is an LLM, the other LLM (when its key is set) is added as plan B and
+    Google Translate as the last resort, so a provider that is down or out of
+    credit automatically fails over to the next one in the chain.
     """
 
     def __init__(self, target_lang: str = "pl"):
@@ -121,37 +125,43 @@ class PostTranslator:
         self._anthropic_client = None
         self._openai_client = None
         self._google_translator = None
-        self._model = "google-translate"
         self._usage = UsageTracker()
+        # Ordered (name, model, fn) tried until one returns a translation.
+        self._backends = []
 
-        provider = self._resolve_provider()
+        for name in self._chain_order(self._resolve_provider()):
+            try:
+                if name == "anthropic" and ANTHROPIC_API_KEY:
+                    from anthropic import Anthropic
+                    self._anthropic_client = Anthropic(
+                        api_key=ANTHROPIC_API_KEY, timeout=TIMEOUT_SECONDS, max_retries=MAX_RETRIES)
+                    self._backends.append(("anthropic", ANTHROPIC_MODEL, self._translate_anthropic))
+                elif name == "openai" and OPENAI_API_KEY:
+                    from openai import OpenAI
+                    self._openai_client = OpenAI(
+                        api_key=OPENAI_API_KEY, timeout=TIMEOUT_SECONDS, max_retries=MAX_RETRIES)
+                    self._backends.append(("openai", OPENAI_MODEL, self._translate_openai))
+                elif name == "google":
+                    from deep_translator import GoogleTranslator
+                    self._google_translator = GoogleTranslator(source="auto", target=target_lang)
+                    self._backends.append(("google-translate", "google-translate", self._translate_google))
+            except Exception as e:
+                logger.warning(f"Translator backend {name!r} unavailable, skipping: {e}")
 
-        if provider == "anthropic":
-            from anthropic import Anthropic
-            self._anthropic_client = Anthropic(
-                api_key=ANTHROPIC_API_KEY,
-                timeout=TIMEOUT_SECONDS,
-                max_retries=MAX_RETRIES,
-            )
-            self._model = ANTHROPIC_MODEL
-            logger.info(f"Translator: Anthropic {self._model} → {target_lang}")
-        elif provider == "openai":
-            from openai import OpenAI
-            self._openai_client = OpenAI(
-                api_key=OPENAI_API_KEY,
-                timeout=TIMEOUT_SECONDS,
-                max_retries=MAX_RETRIES,
-            )
-            self._model = OPENAI_MODEL
-            logger.info(f"Translator: OpenAI {self._model} → {target_lang}")
-        else:
-            from deep_translator import GoogleTranslator
-            self._google_translator = GoogleTranslator(source="auto", target=target_lang)
-            logger.info(f"Translator: Google Translate → {target_lang}")
+        if not self._backends and self._google_translator is None:
+            try:
+                from deep_translator import GoogleTranslator
+                self._google_translator = GoogleTranslator(source="auto", target=target_lang)
+                self._backends.append(("google-translate", "google-translate", self._translate_google))
+            except Exception as e:
+                logger.error(f"No translation backend available: {e}")
+
+        chain = " → ".join(name for name, _m, _f in self._backends) or "(none)"
+        logger.info(f"Translator chain → {target_lang}: {chain}")
 
     @staticmethod
     def _resolve_provider() -> str:
-        """Pick the backend from TRANSLATE_PROVIDER, falling back to google when its key is missing."""
+        """Pick the primary backend from TRANSLATE_PROVIDER, falling back to google when its key is missing."""
         requested = TRANSLATE_PROVIDER
         if requested:
             if requested == "anthropic" and not ANTHROPIC_API_KEY:
@@ -171,6 +181,16 @@ class PostTranslator:
             return "anthropic"
         return "google"
 
+    @staticmethod
+    def _chain_order(provider: str) -> list:
+        """Primary first, then the other LLM as plan B, then Google as last resort.
+        A Google primary stays Google only (no LLM failover)."""
+        if provider == "anthropic":
+            return ["anthropic", "openai", "google"]
+        if provider == "openai":
+            return ["openai", "anthropic", "google"]
+        return ["google"]
+
     def _system_prompt(self) -> str:
         return (
             f"You are a translator. Translate the following text to {self.target_lang}. "
@@ -178,33 +198,30 @@ class PostTranslator:
             "and URLs exactly as they are. Return ONLY the translation, nothing else."
         )
 
-    def _translate_anthropic(self, text: str) -> str:
+    def _translate_anthropic(self, text: str, model: str) -> str:
         """Translate using Anthropic Claude (Messages API)."""
         response = self._anthropic_client.messages.create(
-            model=self._model,
+            model=model,
             max_tokens=MAX_TOKENS,
             temperature=0.3,
             system=self._system_prompt(),
             messages=[{"role": "user", "content": text}],
         )
         usage = response.usage
-        self._usage.record(self._model, usage.input_tokens, usage.output_tokens)
+        self._usage.record(model, usage.input_tokens, usage.output_tokens)
 
         # If the model hit the token cap the translation is cut off — returning a
-        # truncated translation is worse than the original, so fall back to it.
+        # truncated translation is worse than the original, so fail over instead.
         if response.stop_reason == "max_tokens":
-            logger.warning(
-                "Translation hit the token limit and was truncated; using original text"
-            )
             raise ValueError("translation truncated (stop_reason=max_tokens)")
 
         parts = [block.text for block in response.content if getattr(block, "type", None) == "text"]
         return "".join(parts).strip()
 
-    def _translate_openai(self, text: str) -> str:
+    def _translate_openai(self, text: str, model: str) -> str:
         """Translate using OpenAI GPT."""
         response = self._openai_client.chat.completions.create(
-            model=self._model,
+            model=model,
             messages=[
                 {"role": "system", "content": self._system_prompt()},
                 {"role": "user", "content": text},
@@ -213,40 +230,33 @@ class PostTranslator:
             max_tokens=MAX_TOKENS,
         )
         usage = response.usage
-        self._usage.record(self._model, usage.prompt_tokens, usage.completion_tokens)
+        self._usage.record(model, usage.prompt_tokens, usage.completion_tokens)
 
         choice = response.choices[0]
-        # If the model hit the token cap the translation is cut off — returning a
-        # truncated translation is worse than the original, so fall back to it.
+        # If the model hit the token cap the translation is cut off — fail over.
         if choice.finish_reason == "length":
-            logger.warning(
-                "Translation hit the token limit and was truncated; using original text"
-            )
             raise ValueError("translation truncated (finish_reason=length)")
         return choice.message.content.strip()
 
-    def _translate_google(self, text: str) -> str:
-        """Translate using Google Translate (free fallback)."""
+    def _translate_google(self, text: str, model: str = "google-translate") -> str:
+        """Translate using Google Translate (free, last-resort fallback)."""
         truncated = text[:4500] if len(text) > 4500 else text
         self._usage.record("google-translate", len(truncated), len(truncated))
         return self._google_translator.translate(truncated)
 
     def translate(self, text: str) -> str:
-        """Translate text. Returns original if translation fails."""
+        """Translate text through the backend chain. Returns the original if every
+        backend fails (e.g. primary down and fallbacks also unavailable)."""
         if not text or not text.strip():
             return text
-
-        try:
-            if self._anthropic_client:
-                translated = self._translate_anthropic(text)
-            elif self._openai_client:
-                translated = self._translate_openai(text)
-            else:
-                translated = self._translate_google(text)
-
+        for name, model, fn in self._backends:
+            try:
+                translated = fn(text, model)
+            except Exception as e:
+                logger.warning(f"Translation via {name} failed, trying next backend: "
+                               f"{type(e).__name__}: {e}")
+                continue
             if translated:
                 return translated
-            return text
-        except Exception as e:
-            logger.warning(f"Translation failed, using original text: {e}")
-            return text
+            logger.warning(f"Translation via {name} returned empty, trying next backend")
+        return text
