@@ -203,7 +203,8 @@ class PostTranslator:
         response = self._anthropic_client.messages.create(
             model=model,
             max_tokens=MAX_TOKENS,
-            temperature=0.3,
+            # Bez temperature: obecne modele Claude odrzucają ten parametr
+            # (invalid_request_error: "`temperature` is deprecated for this model").
             system=self._system_prompt(),
             messages=[{"role": "user", "content": text}],
         )
